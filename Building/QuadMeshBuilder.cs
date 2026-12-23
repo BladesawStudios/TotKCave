@@ -137,12 +137,30 @@ public static class QuadMeshBuilder
         List<int> localFaceMats = [];
         Dictionary<(Vector3 P, int S0, int S1, int S2), int> vmap = [];
 
+        // Slots are part of a vertex's identity: welding on position alone would let a vertex
+        // shared by quads with different materials keep only one set, handing the wrong
+        // material to the other quad's faces.
+        int VertexOf(Vector3 v, (int A, int B, int C) mats, Vector3 wts, float ao, Vector3 n)
+        {
+            var key = (v, mats.A, mats.B, mats.C);
+            if (weld && vmap.TryGetValue(key, out int at)) return at;
+            at = localVerts.Count;
+            if (weld) vmap[key] = at;
+            localVerts.Add(v);
+            localSlots.Add(mats);
+            localWeights.Add(wts);
+            localAo.Add(new Vector3(ao, ao, ao));
+            localNormals.Add(n);
+            return at;
+        }
+
         var (nx, ny, nz, _) = res.GetNode(i);
         var (layout, ns, cornerOff) = res.GetNodeLayout(i);
         int vps = (1 << ns) + 1;
         int nvq = vps * vps;
         int blockBytes = nvq * 4;
         var facesPat = GetFacePattern(ns);
+        bool[] farSlots = QuadSite.FarSlotsOf(vps);
         float sl = res.GetSidelength(targetLod);
         int nsh = res.GetNodeShift(targetLod);
 
@@ -201,10 +219,12 @@ public static class QuadMeshBuilder
                 // Three 7-bit material ids, at the bit positions the quad mesh fragment
                 // shader unpacks them from, weighted by red, blue and what the two leave.
                 // It picks its third id from bits 24-30 instead on the far triangle half of
-                // the quad, but the two agree on 99.5% of quads, so the halves are not split.
+                // the quad, so where the two differ the halves have vertices of their own
+                // along the diagonal they meet at.
                 int mat0 = (int)((matFlags >> 3) & 0x7F);
                 int mat1 = (int)((matFlags >> 10) & 0x7F);
                 int mat2 = (int)((matFlags >> 17) & 0x7F);
+                int mat3 = (int)((matFlags >> 24) & 0x7F);
 
                 int[] imap = GetIndexMap(ns, top, right, bottom, left, single);
 
@@ -235,6 +255,7 @@ public static class QuadMeshBuilder
                 long oz = ((((nz >> nsh) << 5) + ((posFlags >> 12) & 0x3F)) << 13) - 0x20000;
 
                 int[] localIndices = new int[imap.Length];
+                int[] farIndices = mat2 == mat3 ? localIndices : new int[imap.Length];
 
                 for (int slotIdx = 0; slotIdx < imap.Length; slotIdx++)
                 {
@@ -280,41 +301,19 @@ public static class QuadMeshBuilder
                         n = n.LengthSquared() > 1e-8f ? Vector3.Normalize(n) : Vector3.Zero;
                     }
 
-                    if (weld)
-                    {
-                        // Slots are part of a vertex's identity: welding on position alone
-                        // would let a vertex shared by quads with different materials keep
-                        // only one set, handing the wrong material to the other quad's faces.
-                        var key = (v, mat0, mat1, mat2);
-                        if (!vmap.TryGetValue(key, out int localIdx))
-                        {
-                            localIdx = localVerts.Count;
-                            vmap[key] = localIdx;
-                            localVerts.Add(v);
-                            localSlots.Add((mat0, mat1, mat2));
-                            localWeights.Add(wts);
-                            localAo.Add(new Vector3(ao, ao, ao));
-                            localNormals.Add(n);
-                        }
-                        localIndices[slotIdx] = localIdx;
-                    }
-                    else
-                    {
-                        int localIdx = localVerts.Count;
-                        localVerts.Add(v);
-                        localSlots.Add((mat0, mat1, mat2));
-                        localWeights.Add(wts);
-                        localAo.Add(new Vector3(ao, ao, ao));
-                        localNormals.Add(n);
-                        localIndices[slotIdx] = localIdx;
-                    }
+                    if (mat2 == mat3 || !farSlots[slotIdx])
+                        localIndices[slotIdx] = VertexOf(v, (mat0, mat1, mat2), wts, ao, n);
+                    if (mat2 != mat3 && slotIdx / vps + slotIdx % vps >= vps - 1)
+                        farIndices[slotIdx] = VertexOf(v, (mat0, mat1, mat3), wts, ao, n);
                 }
 
                 foreach (var (a, b_, c) in facesPat)
                 {
-                    int iA = localIndices[a];
-                    int iB = localIndices[b_];
-                    int iC = localIndices[c];
+                    bool far = farSlots[a] || farSlots[b_] || farSlots[c];
+                    int[] indices = far ? farIndices : localIndices;
+                    int iA = indices[a];
+                    int iB = indices[b_];
+                    int iC = indices[c];
 
                     if (iA != iB && iB != iC && iA != iC)
                     {
@@ -322,7 +321,7 @@ public static class QuadMeshBuilder
 
                         Vector3 fw = localWeights[iA] + localWeights[iB] + localWeights[iC];
                         localFaceMats.Add(fw.X >= fw.Y && fw.X >= fw.Z ? mat0
-                                        : fw.Y >= fw.Z ? mat1 : mat2);
+                                        : fw.Y >= fw.Z ? mat1 : far ? mat3 : mat2);
                     }
                 }
             }

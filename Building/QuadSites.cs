@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using TotkCave.Models;
@@ -48,6 +49,17 @@ public sealed class QuadSite
 
     public bool HasTile => WeightsOffset >= 0;
     public long Key => ((long)Page << 32) | (uint)Quad;
+
+    /// <summary>
+    /// Which slots of a quad lie beyond the diagonal between its second and third corners. The
+    /// shader reads the third material from the fourth id field there, so a triangle with such a
+    /// slot, or such a vertex before the edges are collapsed, is drawn with the fourth id. No
+    /// triangle crosses the diagonal.
+    /// </summary>
+    public static bool[] FarSlotsOf(int vps) => Far.GetOrAdd(vps, static side =>
+        [.. Enumerable.Range(0, side * side).Select(slot => slot / side + slot % side >= side)]);
+
+    private static readonly ConcurrentDictionary<int, bool[]> Far = new();
 
     /// <summary>The texel of the weight texture a slot reads.</summary>
     public int TexelOf(int slot) => (TileY + slot / Vps) * TexSide + TileX + slot % Vps;
